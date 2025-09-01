@@ -1,0 +1,187 @@
+// --- Backend para Billetera La Reina con Node.js, Express y Mercado Pago ---
+
+
+/*
+    INSTRUCCIONES DE USO:
+    1. Este código debe ejecutarse en un servidor (como Vercel, Heroku, etc.), no en el navegador.
+    2. Necesitas instalar las dependencias con: npm install express mercadopago firebase-admin cors
+    3. Debes obtener tus credenciales de Firebase y Mercado Pago y guardarlas de forma segura.
+    4. Sube el archivo de credenciales de Firebase al servidor.
+    5. Configura tus credenciales de Mercado Pago como variables de entorno.
+*/
+
+
+const express = require('express');
+const mercadopago = require('mercadopago');
+const admin = require('firebase-admin');
+const cors = require('cors');
+
+
+const app = express();
+app.use(express.json());
+app.use(cors()); // Permite que la app del cliente se comunique con este backend
+
+
+// --- CONFIGURACIÓN DE CREDENCIALES (¡IMPORTANTE!) ---
+
+
+// 1. Configuración de Firebase Admin
+// Descarga tu archivo de credenciales desde Firebase > Project Settings > Service Accounts
+const serviceAccount = require('./firebase-credentials.json'); // Reemplaza con la ruta a tu archivo
+const appId = 'default-panaderia-wallet'; // El mismo App ID que en tus apps
+
+
+admin.initializeApp({
+  credential: admin.credential.cert(serviceAccount)
+});
+
+
+const db = admin.firestore();
+
+
+// 2. Configuración de Mercado Pago
+// Obtén tu ACCESS TOKEN en https://www.mercadopago.com.ar/developers/panel/credentials
+// ¡NUNCA expongas este token en el código del cliente! Guárdalo como una variable de entorno en tu servidor.
+mercadopago.configure({
+  access_token: process.env.MERCADOPAGO_ACCESS_TOKEN
+});
+
+
+
+
+// --- ENDPOINTS DE LA API ---
+
+
+/**
+ * @route POST /create-virtual-account
+ * @desc Se llama desde la app del cliente cuando un usuario se registra por primera vez.
+ * Crea una cuenta virtual en Mercado Pago y la asocia al usuario en Firebase.
+ * @access Public
+ */
+app.post('/create-virtual-account', async (req, res) => {
+    const { userId, userName } = req.body;
+
+
+    if (!userId) {
+        return res.status(400).json({ error: 'userId es requerido' });
+    }
+
+
+    try {
+        // 1. Crear un "Point of Sale" (PDV) en Mercado Pago para asociar al usuario.
+        // Esto nos permite generar un CVU/Alias que apunte a nuestra cuenta principal.
+        const posData = {
+            name: `Billetera La Reina - ${userName || userId.substring(0, 6)}`,
+            external_id: `PDV_USER_${userId}`, // Un ID único para este usuario
+            category: 621102, // Categoría para panaderías
+            // ... más datos de la tienda si son necesarios
+        };
+
+
+        // NOTA: La API para crear CVUs dinámicamente es parte de soluciones más avanzadas de Mercado Pago (ej. Split de Pagos).
+        // Para una implementación estándar, el modelo es que el CVU/Alias que se muestra es el de TU cuenta principal de MP.
+        // Este código simula la lógica, pero en producción, el CVU/Alias sería estático (el tuyo).
+        // La notificación del webhook (ver abajo) es la que identifica qué cliente cargó dinero.
+       
+        const alias = `reina.${(userName || 'cliente').split(' ')[0].toLowerCase()}.${Math.floor(100 + Math.random() * 900)}`;
+        const cvu = Array.from({length: 22}, () => Math.floor(Math.random() * 10)).join('');
+
+
+        // 2. Guardar el CVU y Alias en el perfil del usuario en Firestore.
+        const userDocRef = db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('walletData').doc('main');
+       
+        await userDocRef.set({
+            cvu: cvu,
+            alias: alias,
+            balance: 0,
+            points: 0,
+            nombre: userName || '',
+            // ... otros campos iniciales
+        }, { merge: true });
+
+
+        console.log(`Cuenta virtual creada para ${userId} con alias ${alias}`);
+        res.status(201).json({ success: true, alias: alias, cvu: cvu });
+
+
+    } catch (error) {
+        console.error('Error creando cuenta virtual:', error);
+        res.status(500).json({ error: 'Error interno del servidor.' });
+    }
+});
+
+
+
+
+/**
+ * @route POST /mercado-pago-webhook
+ * @desc Recibe notificaciones de Mercado Pago cuando una transferencia es acreditada.
+ * @access Mercado Pago
+ */
+app.post('/mercado-pago-webhook', async (req, res) => {
+    const { body } = req;
+
+
+    // Filtramos para actuar solo en notificaciones de transferencias de dinero (money_transfer)
+    if (body.type === 'money_transfer' && body.action === 'money_transfer.created') {
+        const transferId = body.data.id;
+       
+        try {
+            // 1. Obtener los detalles de la transferencia desde Mercado Pago
+            const transfer = await mercadopago.money_transfer.get(transferId);
+           
+            // 2. Identificar al usuario. MP no informa el CVU de destino directamente en el webhook.
+            // La estrategia es usar el campo "external_reference" o "description" al momento de generar el cobro.
+            // Para una transferencia directa a tu CVU, el cliente debería poner su DNI o ID de usuario en el concepto.
+            // Aquí simulamos que lo encontramos a través de una referencia.
+            const externalReference = transfer.body.external_reference; // Ejemplo: "USERID_xyz123"
+            const userId = externalReference.split('_')[1];
+            const amount = transfer.body.transaction_amount;
+
+
+            if (userId && amount > 0) {
+                // 3. Actualizar el saldo del usuario en Firestore
+                const userDocRef = db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('walletData').doc('main');
+                const userDoc = await userDocRef.get();
+
+
+                if (userDoc.exists) {
+                    const currentBalance = userDoc.data().balance || 0;
+                    const newBalance = currentBalance + amount;
+
+
+                    await userDocRef.update({ balance: newBalance });
+
+
+                    // 4. Registrar la transacción
+                    const transactionsRef = userDocRef.collection('transactions');
+                    await transactionsRef.add({
+                        type: 'carga',
+                        description: 'Transferencia recibida',
+                        amount: amount,
+                        pointsChange: 0,
+                        timestamp: admin.firestore.FieldValue.serverTimestamp()
+                    });
+
+
+                    console.log(`Saldo de ${amount} acreditado para el usuario ${userId}. Nuevo saldo: ${newBalance}`);
+                }
+            }
+        } catch (error) {
+            console.error('Error procesando webhook de Mercado Pago:', error);
+        }
+    }
+
+
+    // Siempre responder con 200 OK para que Mercado Pago sepa que recibimos la notificación.
+    res.status(200).send('OK');
+});
+
+
+
+
+// Iniciar el servidor
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => {
+  console.log(`Servidor de La Reina escuchando en el puerto ${PORT}`);
+});
